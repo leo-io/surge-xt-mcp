@@ -18,7 +18,7 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#add-the-server-to-your-mcp-client">Install</a> ·
-  <a href="#tools-51">Tools</a> ·
+  <a href="#tools-54">Tools</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -332,10 +332,11 @@ Then use `surge-xt-mcp` as the command, with no arguments, in any block above. `
 - "Load a 19-tone equal temperament scale and play an ascending run."
 - "Watch the synth and tell me which knobs I move."
 
-## Tools (51)
+## Tools (54)
 
 | Workflow | Tools |
 | --- | --- |
+| Manage named synths | `list_instances`, `select_instance`, `register_instance` |
 | Check the connection and installed libraries | `surge_status`, `surge_doctor` |
 | Design and apply a sound | `design_sound`, `apply_recipe` |
 | Understand the current sound | `describe_patch`, `get_parameter`, `list_modulations`, `get_modulation`, `list_effects`, `get_wavetable`, `get_tuning` |
@@ -351,7 +352,7 @@ Then use `surge-xt-mcp` as the command, with no arguments, in any block above. `
 | Follow edits made in Surge XT or another controller | `poll_osc_changes` |
 | Render a stereo WAV from a saved patch | `render_preview` |
 
-Each tool carries a title and read-only, destructive and idempotent hints, so clients can label it and skip confirmation for the 20 tools that only read.
+Each tool carries a title and read-only, destructive and idempotent hints, so clients can label it and skip confirmation for the 21 tools that only read.
 
 **Prompts:** `sound_check`, `design_a_sound`, `explain_current_patch`, `find_a_patch`. **Resources:** `surge://guide`, `surge://parameters`, `surge://performance`.
 
@@ -393,6 +394,8 @@ Set these as environment variables in your client's server entry (most clients a
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `SURGE_INSTANCE_NAME` | `default` | Name for the primary synth on the usual send and receive ports |
+| `SURGE_INSTANCES` | None | Additional synths on the same host, separated by commas, each written as `name:in:out` |
 | `SURGE_OSC_HOST` | `127.0.0.1` | Host running Surge XT |
 | `SURGE_OSC_SEND_PORT` | `53280` | Surge XT OSC In port |
 | `SURGE_OSC_RECV_PORT` | `53281` | Surge XT OSC Out port, where replies arrive |
@@ -408,6 +411,16 @@ Set these as environment variables in your client's server entry (most clients a
 | `MCP_HTTP_PUBLIC_HOST` | None | Extra hostname accepted from an HTTP client or reverse proxy |
 
 Command-line flags override the matching variables: `--osc-host`, `--osc-send-port`, `--osc-recv-port` and `--transport`. `--version` prints the version. `--doctor` prints the diagnosis as JSON and exits with status 1 when the OSC round trip fails.
+
+### Several synths in one DAW
+
+Give every Surge XT plug-in two unique ports under **Menu → OSC Settings**. For example, use In `53280` and Out `53281` for Bass, In `53282` and Out `53283` for Keys, and In `53284` and Out `53285` for Pad. Enable both directions and send replies to `127.0.0.1` on the same machine.
+
+Set `SURGE_INSTANCE_NAME=bass` and `SURGE_INSTANCES=keys:53282:53283,pad:53284:53285` in your MCP server environment. Restart the server and call `list_instances`. Check each row's `connected` flag and patch against the plug-in before making edits. Names refer to port pairs and stay the same when you reorder DAW tracks.
+
+All live tools accept an optional `instance`. For example, call `set_filter(instance="bass", cutoff=0.42)` to change just Bass. Use `select_instance(name="pad")` to direct subsequent calls in this MCP session to Pad. An explicit target overrides that choice for one call. Keep the same target for note IDs, scores and change cursors.
+
+To add a synth until server restart, call `register_instance(name="lead", send_port=53286, recv_port=53287)`, then `surge_status(instance="lead")`. Registration is shared across sessions and leaves your selection unchanged. Add the entry to `SURGE_INSTANCES` to keep it across restarts.
 
 ### Several clients at once
 

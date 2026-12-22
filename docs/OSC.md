@@ -12,6 +12,12 @@ In Surge XT: **Menu → OSC Settings** — enable OSC In (default UDP **53280**)
 
 > **Windows note:** Hyper-V/WSL can reserve UDP ranges that include 53280–53281 (`netsh interface ipv4 show excludedportrange protocol=udp`). If `surge_status` reports a reply-port bind error or queries time out, pick a free pair (for example In `48000`, Out `48001`) in Surge XT's OSC Settings and set `SURGE_OSC_SEND_PORT` / `SURGE_OSC_RECV_PORT` to match, then restart Surge XT. Sending still works when only the reply port is blocked, but readback (`get_parameter`, current patch) needs the reply path.
 
+## Several synths, one server
+
+Each named synth uses its own OSC In and Out on the configured host. Set `SURGE_INSTANCE_NAME` for the primary port pair and `SURGE_INSTANCES` for additional pairs, for example `keys:53282:53283,pad:53284:53285`. Names are case-insensitive. Each port can appear only once across both directions. The server routes requests by port and sends the same documented OSC paths to every synth. Sharing an output port across synths would make replies ambiguous.
+
+Use `list_instances` to query configured endpoints. It cannot discover DAW track names. Check the actual ports in each plug-in after duplicating a track or reopening a project.
+
 ## One reply port, several servers
 
 Surge XT sends every reply to a single UDP port, and one process can bind it. Each MCP client usually starts a server of its own, so the servers on one machine share the port among themselves.

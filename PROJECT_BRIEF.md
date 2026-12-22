@@ -70,6 +70,10 @@ Support searchable live parameter and FX discovery, modulation inspection, perfo
 
 The original beta targeted the 1.3 series. The 1.3.0 dispatcher rejects current-patch queries and returns parameter values as strings. The current server requires typed replies and current-patch readback for its live workflows. The tested live target is 1.3.4. Legacy parameter text and patch-loaded notifications have dedicated compatibility paths. Operations missing from the older synth report their capability or dispatch-only result. Offline library and recipe tools run independently.
 
+## Multiple synths in one DAW
+
+One server can control several Surge XT plug-ins on the configured host. Each named instance has a unique pair of OSC ports. The existing single-synth settings remain the initial target. A client can list connections, register another synth and select a session default. Explicit per-call targeting takes priority. Unknown names fail before dispatch. Notes, scores, edits and OSC replies belong to the targeted instance. The server does not inspect DAW tracks or change plug-in port settings.
+
 ## Instrument functionality
 
 Cover every command family in the documented Surge XT 1.3.4 OSC interface. Include independently held MIDI/frequency voices, all five note expressions, timed polyphonic performance, category navigation, deformation, individual modulation routes, and tuning search-folder selection/reset. Verify operations from live replies when available and describe send-only operations explicitly.

@@ -6,6 +6,10 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- Control multiple Surge XT instances from one server. All live tools accept an optional `instance`. Use `list_instances` to check connectivity, `select_instance` for a session default and `register_instance` to add another synth until restart. Set `SURGE_INSTANCE_NAME` and `SURGE_INSTANCES` for persistent names and ports. Each synth has its own readback, notes, playback and change history.
+
 ## [0.2.2] - 2026-11-29
 
 ### Fixed

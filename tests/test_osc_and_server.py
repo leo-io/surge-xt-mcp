@@ -33,6 +33,7 @@ class FakeSurge:
 
     def __init__(self) -> None:
         self.in_port = _free_port()
+        self.patch: str | None = "Factory/Test Patch"
         self.out_port = _free_port()
         self.reply = SimpleUDPClient("127.0.0.1", self.out_port)
         self.note_on = threading.Event()
@@ -61,8 +62,8 @@ class FakeSurge:
             reply.send_message("/error", "No parameter with this address")
         elif address == "/q/param/only-doc":
             reply.send_message("/doc/param/only-doc", ["Value", "int", 0, 5])
-        elif address == "/q/patch":
-            reply.send_message("/patch", "Factory/Test Patch")
+        elif address == "/q/patch" and self.patch is not None:
+            reply.send_message("/patch", self.patch)
         elif address == "/q/param/legacy":  # Surge XT 1.3.0 answers in text
             reply.send_message("/param/legacy", "Cutoff 0.5 (normalized)")
         elif address == "/q/param/twice":  # an older answer to another server's query, then ours
@@ -119,11 +120,11 @@ def test_verify_after_write(monkeypatch) -> None:  # type: ignore[no-untyped-def
                 replies=[OscReply(address, (self.value, "41.957 %"))],
             )
 
-    monkeypatch.setattr(server, "_client", FakeClient(0.42))
+    monkeypatch.setattr(server._registry().primary, "osc", FakeClient(0.42))
     ok, observed, _display = server._verify("/param/macro/1", 0.42, "float")
     assert ok and observed == 0.42
 
-    monkeypatch.setattr(server, "_client", FakeClient(0.415))
+    monkeypatch.setattr(server._registry().primary, "osc", FakeClient(0.415))
     monkeypatch.setattr(server, "_VERIFY_DEADLINE_S", 0.2)
     stale_ok, stale_observed, _ = server._verify("/param/macro/1", 0.42, "float")
     assert not stale_ok and stale_observed == 0.415
@@ -179,7 +180,7 @@ async def test_mcp_tool_registry() -> None:
         "set_modulation",
     }
     assert expected.issubset(names)
-    assert len(names) == 51
+    assert len(names) == 54
     by_name = {tool.name: tool for tool in tools}
     for tool in tools:
         assert tool.title and tool.annotations is not None, tool.name
@@ -615,8 +616,9 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeSurge]:
     fake.start()
     config = ServerConfig(osc_send_port=fake.in_port, osc_recv_port=fake.out_port, osc_timeout=0.45)
     osc = SurgeOscClient(config)
-    monkeypatch.setattr(server, "_client", osc)
+    monkeypatch.setattr(server._registry().primary, "osc", osc)
     monkeypatch.setattr(server, "_config", config)
+    monkeypatch.setattr(server._registry().primary, "config", config)
     try:
         yield fake
     finally:
@@ -655,7 +657,7 @@ def test_disconnected_reads_and_stale_saves(
     osc = SurgeOscClient(
         ServerConfig(osc_send_port=_free_port(), osc_recv_port=_free_port(), osc_timeout=0.05)
     )
-    monkeypatch.setattr(server, "_client", osc)
+    monkeypatch.setattr(server._registry().primary, "osc", osc)
     monkeypatch.setattr(server, "_VERIFY_DEADLINE_S", 0.12)
     monkeypatch.setattr(server, "_config", replace(server._config, patch_timeout=0.12))
     try:
@@ -774,7 +776,7 @@ def test_partial_recipe_send_failure(monkeypatch: pytest.MonkeyPatch) -> None:
             if address.endswith("/2"):
                 raise OSError("transport closed")
 
-    monkeypatch.setattr(server, "_client", BrokenSender())
+    monkeypatch.setattr(server._registry().primary, "osc", BrokenSender())
     result = server.apply_recipe(
         [{"address": "/param/macro/1", "value": 0.3}, {"address": "/param/macro/2", "value": 0.4}]
     )
@@ -816,7 +818,7 @@ def test_tuning_retries_only_readback(tmp_path: Path, monkeypatch: pytest.Monkey
             self.sent.append((address, value))
 
     synth = DelayedTuning()
-    monkeypatch.setattr(server, "_client", synth)
+    monkeypatch.setattr(server._registry().primary, "osc", synth)
     assert server.load_tuning(str(path))["verified"]
     assert synth.calls == 3 and synth.sent == [("/tuning/kbm", str(path.with_suffix("")))]
 
@@ -859,7 +861,7 @@ def test_legacy_patch_query_error_reports_upgrade(monkeypatch: pytest.MonkeyPatc
         def query(self, address: str) -> QueryResult:
             return QueryResult(address)
 
-    monkeypatch.setattr(server, "_client", OlderSurge())
+    monkeypatch.setattr(server._registry().primary, "osc", OlderSurge())
     status = server.surge_status()
     assert status["ok"] is False and status["connected"] is False
     assert "1.3.4" in str(status["hint"]) and "replied" in str(status["hint"])
@@ -891,7 +893,7 @@ def test_legacy_notifications_and_typed_tool_results(
     osc = SurgeOscClient(
         ServerConfig(osc_send_port=fake.in_port, osc_recv_port=fake.out_port, osc_timeout=0.35)
     )
-    monkeypatch.setattr(server, "_client", osc)
+    monkeypatch.setattr(server._registry().primary, "osc", osc)
     try:
         status = server.surge_status()
         assert (

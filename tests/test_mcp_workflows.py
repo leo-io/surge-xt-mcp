@@ -212,6 +212,16 @@ async def test_disposable_synth(tmp_path: Path) -> None:
             return result
 
         assert (await checked("surge_status"))["connected"]
+        assert (await checked("list_instances"))["instances"][0]["connected"]
+        await checked("select_instance", name="default")
+        # Exercise registration without contacting any other endpoint.
+        duplicate = await invoke(
+            "register_instance",
+            name="duplicate",
+            send_port=int(env["SURGE_OSC_SEND_PORT"]),
+            recv_port=int(env["SURGE_OSC_RECV_PORT"]),
+        )
+        assert not duplicate["ok"]
         assert (await invoke("list_patches", search="Init Saw", limit=3))["count"] > 0
         assert (await invoke("list_patch_categories"))["categories"]
         assert (await invoke("list_parameters", search="cutoff"))["parameters"]

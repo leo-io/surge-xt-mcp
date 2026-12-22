@@ -2,6 +2,12 @@
 
 Product contract: [`PROJECT_BRIEF.md`](PROJECT_BRIEF.md). This file records architecture, verified research, milestones, gates, and delivery evidence.
 
+## Named synth instances (unreleased)
+
+The registry assigns one OSC client and independent edit, voice and playback state to each port pair. A request binds its target before entering the edit lock, including nested recipe calls. Background scores retain the target that started them. The server shares the registry across clients and tracks the selected name per MCP session.
+
+`tests/test_instances.py` exercises two UDP peers over stdio and HTTP, explicit and default routing, simultaneous playback, invalid names, conflicting ports and shutdown. A real DAW still requires separate OSC In and Out settings in each plug-in.
+
 ## Research and version verification (2026-11-28)
 
 - **Surge XT control surfaces** (Surge XT source + manual, fetched this session): full two-way OSC since 1.3.0. Defaults from `src/common/globals.h`: OSC In `53280`, OSC Out `53281`, out IP `127.0.0.1`. Dispatcher in `src/surge-xt/osc/OpenSoundControl.cpp` confirms: `/param/...` normalized floats with `/q` query prefix and `/doc/...` replies; `/q/all_params`, `/q/all_mods`; `/mnote`, `/fnote`, `/pbend`, `/cc`, `/ne`; `/allnotesoff`; `/patch/load|load_user|save|save_user|random|incr|decr` plus `/q/patch`; `/wavetable/<a|b>/osc/<1-3>/...`; `/mod/[mute/][a|b/]<source>[/index]` with (target-address, depth) args; extended options (`abs+`, `enable+`, `extend+`, `tempo_sync+`, `deform+`, portamento options).

@@ -60,6 +60,8 @@ class ServerConfig:
     osc_listen_host: str = DEFAULT_OSC_HOST
     http_public_host: str = ""
     patch_timeout: float = DEFAULT_PATCH_TIMEOUT
+    instance_name: str = "default"
+    extra_instances: str = ""
 
     @classmethod
     def from_env(cls) -> ServerConfig:
@@ -73,6 +75,8 @@ class ServerConfig:
             osc_recv_port=_env_port("SURGE_OSC_RECV_PORT", DEFAULT_OSC_RECV_PORT),
             osc_timeout=_env_float("SURGE_OSC_TIMEOUT", DEFAULT_OSC_TIMEOUT),
             patch_timeout=_env_float("SURGE_PATCH_TIMEOUT", DEFAULT_PATCH_TIMEOUT),
+            instance_name=os.environ.get("SURGE_INSTANCE_NAME", "default").strip(),
+            extra_instances=os.environ.get("SURGE_INSTANCES", "").strip(),
             transport=transport,
             http_host=os.environ.get("MCP_HTTP_HOST", DEFAULT_HTTP_HOST).strip()
             or DEFAULT_HTTP_HOST,

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import wraps
@@ -28,6 +30,7 @@ from mcp.types import ToolAnnotations
 
 from surge_xt_mcp import __version__, catalog, patches, performance, recipes, render
 from surge_xt_mcp.config import ServerConfig
+from surge_xt_mcp.instances import Instance, InstanceRegistry
 from surge_xt_mcp.osc_client import (
     LEGACY_PATCH_ERROR,
     QueryResult,
@@ -38,6 +41,9 @@ from surge_xt_mcp.osc_client import (
 
 INSTRUCTIONS = """You control Surge XT, a free open-source hybrid synthesizer, over OSC.
 
+For multiple synths, call list_instances and pass instance by name on each live tool.
+select_instance changes the default only for this session. Check the target with surge_status
+before editing. Use the same instance for starting, shaping and stopping a note or score.
 Start with surge_status. If Surge XT is unreachable, tell the user to open Surge XT
 (standalone or in their DAW), enable OSC In and OSC Out under Menu -> OSC Settings, and
 keep the default ports (in 53280, out 53281) unless configured otherwise.
@@ -53,10 +59,11 @@ are installed; without them, audition live instead and say so plainly."""
 REPOSITORY_URL = "https://github.com/RandyNorthrup/surge-xt-mcp"
 
 _config = ServerConfig.from_env()
-_client: SurgeOscClient | None = None
-
-_client_lock = threading.Lock()
-_edit_lock = threading.RLock()
+_instances: InstanceRegistry | None = None
+_registry_lock = threading.Lock()
+_save_lock = threading.Lock()
+_PROBE_WORKERS = 8
+_active: ContextVar[Instance | None] = ContextVar("active_instance", default=None)
 _cancelled: ContextVar[threading.Event | None] = ContextVar("cancelled", default=None)
 _P = ParamSpec("_P")
 
@@ -92,8 +99,66 @@ mcp._mcp_server.version = __version__
 _Tool = Callable[_P, dict[str, object]]
 
 
+def _registry() -> InstanceRegistry:
+    """Build after CLI port overrides, or on first use when embedded."""
+    global _instances
+    with _registry_lock:
+        if _instances is None:
+            _instances = InstanceRegistry(_config)
+        return _instances
+
+
+def _session() -> object:
+    try:
+        return mcp._mcp_server.request_context.session
+    except LookupError:
+        return mcp  # Direct Python and CLI calls outside an MCP request.
+
+
+def _target() -> Instance:
+    return _active.get() or _registry().resolve(_session())
+
+
+def _routed(fn: _Tool[_P]) -> _Tool[_P]:
+    """Bind a live call before taking edit locks. Nested tools inherit the same target."""
+
+    @wraps(fn)
+    def routed(*args: _P.args, **kwargs: _P.kwargs) -> dict[str, object]:
+        name = kwargs.pop("instance", None)
+        if name is None and _active.get() is not None:
+            return fn(*args, **kwargs)
+        if name is not None and not isinstance(name, str):
+            return {"ok": False, "error": "Use an instance name from list_instances."}
+        try:
+            target = _registry().resolve(_session(), name)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        token = _active.set(target)
+        try:
+            result = fn(*args, **kwargs)
+            if name is not None or target.name != "default":
+                return {**result, "instance": target.name}
+            return result
+        finally:
+            _active.reset(token)
+
+    # FastMCP builds its schema from the callable signature. Add the common routing
+    # keyword once, leaving the tool bodies and existing positional arguments intact.
+    sig = inspect.signature(fn, eval_str=True)
+    selector = inspect.Parameter(
+        "instance", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None
+    )
+    routed.__signature__ = sig.replace(parameters=[*sig.parameters.values(), selector])  # type: ignore[attr-defined]
+    return routed
+
+
 def tool(
-    title: str, *, read_only: bool = False, destructive: bool = False, idempotent: bool = False
+    title: str,
+    *,
+    live: bool = True,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
 ) -> Callable[[_Tool[_P]], _Tool[_P]]:
     """Register a tool with client hints and keep blocking calls off the MCP event loop.
 
@@ -102,6 +167,9 @@ def tool(
     """
 
     def register(fn: _Tool[_P]) -> _Tool[_P]:
+        if live:
+            fn = _routed(fn)
+
         @wraps(fn)
         async def invoke(*args: _P.args, **kwargs: _P.kwargs) -> dict[str, object]:
             cancelled = threading.Event()
@@ -138,7 +206,7 @@ def edit(fn: Callable[_P, dict[str, object]]) -> Callable[_P, dict[str, object]]
 
     @wraps(fn)
     def invoke(*args: _P.args, **kwargs: _P.kwargs) -> dict[str, object]:
-        with _edit_lock:
+        with _target().edit_lock:
             cancelled = _cancelled.get()
             if cancelled is not None and cancelled.is_set():
                 return {"ok": False, "error": "Edit canceled before dispatch."}
@@ -148,19 +216,16 @@ def edit(fn: Callable[_P, dict[str, object]]) -> Callable[_P, dict[str, object]]
 
 
 def client() -> SurgeOscClient:
-    global _client
-    with _client_lock:
-        if _client is None:
-            _client = SurgeOscClient(_config)
-        return _client
+    return _target().client()
 
 
-def _osc_error_hint() -> str:
+def _osc_error_hint(config: ServerConfig | None = None) -> str:
+    config = config or _target().config
     return (
         "No reply from Surge XT. Open Surge XT 1.3.4, enable OSC In and OSC Out "
         "(Menu -> OSC Settings), and confirm Surge XT OSC In matches "
-        f"SURGE_OSC_SEND_PORT ({_config.osc_send_port}) and OSC Out matches "
-        f"SURGE_OSC_RECV_PORT ({_config.osc_recv_port})."
+        f"SURGE_OSC_SEND_PORT ({config.osc_send_port}) and OSC Out matches "
+        f"SURGE_OSC_RECV_PORT ({config.osc_recv_port})."
     )
 
 
@@ -169,12 +234,22 @@ def surge_status() -> dict[str, object]:
     """Report server config, OSC reachability, current patch, and render availability.
     reply_port_mode is direct when this server owns Surge XT's reply port. It is shared when
     another server on this machine owns the port and passes the replies on."""
-    synth = client()
+    return {
+        **_connection(_target()),
+        "render": render.render_status(),
+        "transport": _config.transport,
+        "server_version": __version__,
+    }
+
+
+def _connection(target: Instance) -> dict[str, object]:
+    config = target.config
+    synth = target.client()
     result = synth.ping()
     patch = result.first_string() if result.ok else None
     connected = patch is not None
     protocol = "typed" if connected else "unknown"
-    hint = None if connected else result.error_text or _osc_error_hint()
+    hint = None if connected else result.error_text or _osc_error_hint(config)
     if result.error_text == LEGACY_PATCH_ERROR:
         protocol = "legacy_text"
         probe = synth.query("/param/macro/1")
@@ -185,11 +260,12 @@ def surge_status() -> dict[str, object]:
         )
     return {
         "ok": connected,
+        "instance": target.name,
         "connected": connected,
-        "osc_listen_host": _config.osc_listen_host,
-        "osc_host": _config.osc_host,
-        "osc_send_port": _config.osc_send_port,
-        "osc_recv_port": _config.osc_recv_port,
+        "osc_listen_host": config.osc_listen_host,
+        "osc_host": config.osc_host,
+        "osc_send_port": config.osc_send_port,
+        "osc_recv_port": config.osc_recv_port,
         "listen_error": synth.listen_error,
         "reply_port_mode": synth.reply_mode,
         "reply_port_guests": synth.reply_guests,
@@ -199,9 +275,57 @@ def surge_status() -> dict[str, object]:
         if protocol == "legacy_text" and connected
         else None,
         "hint": hint,
-        "render": render.render_status(),
-        "transport": _config.transport,
-        "server_version": __version__,
+    }
+
+
+def _probe(target: Instance) -> dict[str, object]:
+    try:
+        status = _connection(target)
+    except OSError as exc:
+        status = {"connected": False, "hint": str(exc)}
+    return {
+        "name": target.name,
+        "connected": status["connected"],
+        "current_patch": status.get("current_patch"),
+        "hint": status["hint"],
+        "send_port": target.config.osc_send_port,
+        "recv_port": target.config.osc_recv_port,
+    }
+
+
+@tool("List Surge XT instances", live=False, read_only=True)
+def list_instances() -> dict[str, object]:
+    """Check each configured synth and show this session's selected instance and port pairs."""
+    selected = _target().name
+    with ThreadPoolExecutor(max_workers=_PROBE_WORKERS) as pool:
+        rows = list(pool.map(_probe, _registry().snapshot()))
+    return {"ok": True, "selected": selected, "instances": rows}
+
+
+@tool("Select a Surge XT instance", live=False, idempotent=True)
+def select_instance(name: str) -> dict[str, object]:
+    """Set this session's default target. An explicit instance overrides it for one call."""
+    try:
+        target = _registry().select(_session(), name)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "selected": target.name, "tip": "Check connectivity with surge_status."}
+
+
+@tool("Register a Surge XT instance", live=False)
+def register_instance(name: str, send_port: int, recv_port: int) -> dict[str, object]:
+    """Register a synth on the configured host until restart. Use its OSC In as send_port
+    and OSC Out as recv_port. Registration does not select the synth or verify connectivity."""
+    try:
+        target = _registry().register(name, send_port, recv_port)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "instance": target.name,
+        "send_port": send_port,
+        "recv_port": recv_port,
+        "tip": "Check this instance with surge_status before editing.",
     }
 
 
@@ -230,6 +354,7 @@ def surge_doctor() -> dict[str, object]:
             {"source": root.source, "path": str(root.path), "exists": exists, "patches": count}
         )
     status = surge_status()
+    config = _target().config
     return {
         "surge_found": any(bool(r["exists"]) for r in roots),
         "roots": roots,
@@ -237,19 +362,19 @@ def surge_doctor() -> dict[str, object]:
         "setup_steps": [
             "Install Surge XT 1.3.4 from https://surge-synthesizer.github.io/",
             "Open Surge XT standalone or as a plugin in your DAW.",
-            f"Use OSC In {_config.osc_send_port} and OSC Out {_config.osc_recv_port}.",
+            f"Use OSC In {config.osc_send_port} and OSC Out {config.osc_recv_port}.",
             "Keep Surge XT open while using live tools; patch browsing works without it.",
         ],
     }
 
 
-@tool("List patch categories", read_only=True)
+@tool("List patch categories", read_only=True, live=False)
 def list_patch_categories(source: str = "") -> dict[str, object]:
     """List patch categories (Basses, Pads, Leads...) with counts. Works offline."""
     return {"categories": patches.list_categories(source=source)}
 
 
-@tool("Browse patches", read_only=True)
+@tool("Browse patches", read_only=True, live=False)
 def list_patches(
     category: str = "", search: str = "", source: str = "", limit: int = 50, offset: int = 0
 ) -> dict[str, object]:
@@ -277,7 +402,7 @@ def list_patches(
     }
 
 
-@tool("Read patch file details", read_only=True)
+@tool("Read patch file details", read_only=True, live=False)
 def patch_info(name: str = "", path: str = "") -> dict[str, object]:
     """Read a patch file's author, comment, category and license. Works offline.
     Pass a library name as load_patch accepts it, or an .fxp path."""
@@ -459,6 +584,15 @@ def save_patch(
 ) -> dict[str, object]:
     """Save and verify an FXP. Omit the name for the synth's metadata-derived name/category.
     Protected creations use a shared path. Native user overwrites use save_user."""
+    # All instances share the FXP library. A concurrent overwrite could otherwise
+    # be mistaken for confirmation of this synth's save.
+    with _save_lock:
+        return _save_patch(name, user, overwrite, use_synth_user_folder)
+
+
+def _save_patch(
+    name: str | None, user: bool, overwrite: bool, use_synth_user_folder: bool
+) -> dict[str, object]:
     try:
         if name is None:
             if not user:
@@ -505,20 +639,20 @@ def _change_patch(
     previous: str | None = None,
     category: bool = False,
 ) -> dict[str, object]:
-    global _changing_patch
     synth = client()
-    with _playback_lock:
-        _changing_patch = True
-        if _playback is not None:
-            _playback.set()
+    target = _target()
+    with target.playback_lock:
+        target.changing_patch = True
+        if target.playback is not None:
+            target.playback.set()
     try:
-        with _playback_lock:
-            _voices.release_owned(synth.send, list(_voices.held.values()))
+        with target.playback_lock:
+            target.voices.release_owned(synth.send, list(target.voices.held.values()))
         if expected is not None and expected.is_file():
             before = synth.ping().first_string()
             local = _config.osc_host in ("localhost", "127.0.0.1")
-            target = patches.reported_patch(str(expected), local=local)
-            if before and patches.matches_reported_patch(before, target, local=local):
+            reported = patches.reported_patch(str(expected), local=local)
+            if before and patches.matches_reported_patch(before, reported, local=local):
                 # A stale /q/patch reply for the same path cannot prove a reload. Force two
                 # observable path transitions using identical patch bytes and the original basename.
                 folder = None if local else expected.parent
@@ -542,8 +676,8 @@ def _change_patch(
         synth.send(command, *args)
         return _patch_readback(expected, previous, category=category, revision=revision)
     finally:
-        with _playback_lock:
-            _changing_patch = False
+        with target.playback_lock:
+            target.changing_patch = False
 
 
 def _browse_patch(address: str, *, category: bool = False) -> dict[str, object]:
@@ -593,7 +727,7 @@ def next_patch(previous: bool = False, category: bool = False) -> dict[str, obje
     return _browse_patch(f"/patch/{step}{'_category' if category else ''}", category=category)
 
 
-@tool("List curated parameters", read_only=True)
+@tool("List curated parameters", read_only=True, live=False)
 def list_parameters(section: str = "", search: str = "") -> dict[str, object]:
     """List curated sound-design parameters by section (oscillator, mixer,
     filter, envelope, lfo, amp, scene, global, macro) or search words. For the
@@ -1166,7 +1300,7 @@ def describe_patch(both_scenes: bool = False) -> dict[str, object]:
     }
 
 
-@tool("Design a sound from words", read_only=True)
+@tool("Design a sound from words", read_only=True, live=False)
 def design_sound(description: str, scene: str = "a") -> dict[str, object]:
     """Turn a plain-English sound description ("dark punchy bass", "wide evolving
     pad with reverb") into an inspectable recipe in real units. Load start_patch, then pass
@@ -1713,7 +1847,7 @@ def set_wavetable(wavetable_id: int, scene: str = "a", osc: int = 1) -> dict[str
     return _change_wavetable(scene, osc, "id", wavetable_id)
 
 
-@tool("Browse tuning files", read_only=True)
+@tool("Browse tuning files", read_only=True, live=False)
 def list_tunings(
     search: str = "", kind: str = "", limit: int = 50, offset: int = 0, directory: str = ""
 ) -> dict[str, object]:
@@ -1897,11 +2031,6 @@ def _midi(note: str) -> int:
     return recipes.note_name_to_midi(note)
 
 
-_voices = performance.Voices()
-_playback_lock = threading.Lock()
-_playback: threading.Event | None = None
-_changing_patch = False
-_last_performance: performance.PlaybackRun | None = None
 _MAX_AUDITION_SECONDS = 30.0
 _PANIC_HANDOFF_SECONDS = 0.10
 _MAX_CHORD_NOTES = 32
@@ -1917,37 +2046,37 @@ _SENT = {
 def _audition(
     groups: list[list[float]], velocity: int, seconds: float, address: str
 ) -> dict[str, object]:
-    global _playback
     if not 1 <= velocity <= 127 or not 0.05 <= seconds <= _MAX_AUDITION_SECONDS:
         return {"ok": False, "error": "Use velocity 1-127 and a duration of 0.05-30 seconds."}
     if len(groups) * seconds > _MAX_AUDITION_SECONDS:
         return {"ok": False, "error": "Keep the total audition at or below 30 seconds."}
     synth = client()
     stopped = _cancelled.get() or threading.Event()
-    with _playback_lock:
-        if _changing_patch or _playback is not None:
+    target = _target()
+    with target.playback_lock:
+        if target.changing_patch or target.playback is not None:
             return {
                 "ok": False,
                 "error": "Playback or a patch change is in progress. Use stop_notes or wait.",
             }
-        _playback = stopped
+        target.playback = stopped
     try:
         for group in groups:
             held: list[performance.Voice] = []
             try:
-                with _playback_lock:
+                with target.playback_lock:
                     if stopped.is_set():
                         break
                     for pitch in group:
-                        held.append(_voices.start(synth.send, address, pitch, velocity))
+                        held.append(target.voices.start(synth.send, address, pitch, velocity))
                 stopped.wait(seconds)
             finally:
-                with _playback_lock:
-                    _voices.release_owned(synth.send, held)
+                with target.playback_lock:
+                    target.voices.release_owned(synth.send, held)
         return {**_SENT, "stopped": stopped.is_set()}
     finally:
-        with _playback_lock:
-            _playback = None
+        with target.playback_lock:
+            target.playback = None
 
 
 @tool("Hold a note")
@@ -1964,13 +2093,14 @@ def start_note(
             performance.check_id(note_id)
         if not 1 <= velocity <= 127:
             raise ValueError("Use velocity 1-127.")
-        with _playback_lock:
+        target = _target()
+        with target.playback_lock:
             cancelled = _cancelled.get()
             if cancelled is not None and cancelled.is_set():
                 return {"ok": False, "error": "Note start canceled."}
-            if _changing_patch:
+            if target.changing_patch:
                 raise ValueError("Wait for the patch change before starting a note.")
-            voice = _voices.start(client().send, address, pitch, velocity, note_id)
+            voice = target.voices.start(client().send, address, pitch, velocity, note_id)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     return {**_SENT, "note_id": voice.id, "address": address, "pitch": pitch, "velocity": velocity}
@@ -1986,8 +2116,9 @@ def set_note_expression(
         if note_id != 0:
             performance.check_id(note_id)
         performance.check_expression(parameter, value)
-        with _playback_lock:
-            if note_id not in _voices.held and not external:
+        target = _target()
+        with target.playback_lock:
+            if note_id not in target.voices.held and not external:
                 raise ValueError("Unknown held note ID. Use start_note or specify external=True.")
             client().send(f"/ne/{parameter}", float(note_id), float(value))
     except ValueError as exc:
@@ -2003,10 +2134,11 @@ def release_note(note_id: int, velocity: int = 0, external: bool = False) -> dic
             performance.check_id(note_id)
         if not 0 <= velocity <= 127:
             raise ValueError("Use release velocity 0-127.")
-        with _playback_lock:
-            voice = _voices.held.get(note_id)
+        target = _target()
+        with target.playback_lock:
+            voice = target.voices.held.get(note_id)
             if voice is not None:
-                _voices.release(client().send, voice, velocity)
+                target.voices.release(client().send, voice, velocity)
             elif external:
                 client().send("/mnote/rel", 0.0, float(velocity), float(note_id))
             else:
@@ -2019,11 +2151,13 @@ def release_note(note_id: int, velocity: int = 0, external: bool = False) -> dic
 @tool("List held notes", read_only=True)
 def held_notes() -> dict[str, object]:
     """List note-ons this server owns. The synth does not expose a sounding-voice query."""
-    with _playback_lock:
+    target = _target()
+    with target.playback_lock:
         voices = [
-            {"note_id": v.id, "address": v.address, "pitch": v.pitch} for v in _voices.held.values()
+            {"note_id": v.id, "address": v.address, "pitch": v.pitch}
+            for v in target.voices.held.values()
         ]
-        running = _playback is not None
+        running = target.playback is not None
     return {
         "ok": True,
         "voices": voices,
@@ -2033,41 +2167,43 @@ def held_notes() -> dict[str, object]:
 
 
 def _perform(
-    synth: SurgeOscClient, events: list[performance.ScoreEvent], run: performance.PlaybackRun
+    target: Instance,
+    synth: SurgeOscClient,
+    events: list[performance.ScoreEvent],
+    run: performance.PlaybackRun,
 ) -> dict[str, object]:
-    global _playback
     active: dict[int, performance.Voice] = {}
     error = None
     try:
         for event in events:
             run.stop.wait(max(0.0, run.started + event.seconds - time.monotonic()))
-            with _playback_lock:
+            with target.playback_lock:
                 if run.stop.is_set():
                     break
                 if event.action == "on":
-                    active[event.voice] = _voices.start(
+                    active[event.voice] = target.voices.start(
                         synth.send, event.address, event.value, event.velocity
                     )
                 elif event.action == "off":
-                    _voices.release(synth.send, active[event.voice], event.velocity)
+                    target.voices.release(synth.send, active[event.voice], event.velocity)
                     del active[event.voice]
                 else:
                     voice = active[event.voice]
-                    if _voices.held.get(voice.id) is voice:
+                    if target.voices.held.get(voice.id) is voice:
                         synth.send(f"/ne/{event.address}", float(voice.id), event.value)
                 run.processed += 1
     except (OSError, ValueError) as exc:
         error = f"Playback interrupted: {exc}. Check held_notes."
     finally:
-        with _playback_lock:
+        with target.playback_lock:
             try:
-                _voices.release_owned(synth.send, list(active.values()))
+                target.voices.release_owned(synth.send, list(active.values()))
             except OSError as exc:
                 error = f"Some note releases failed: {exc}. Check held_notes and use stop_notes."
             run.error = error
             run.finished = time.monotonic()
             run.state = "failed" if error else ("stopped" if run.stop.is_set() else "completed")
-            _playback = None
+            target.playback = None
             run.done.set()
     return {**_SENT, **run.status(), "ok": error is None}
 
@@ -2080,25 +2216,25 @@ def play_performance(
     Each note takes at, duration, note or frequency_hz, optional velocity, release_velocity and
     expression points [{at, parameter, value}] relative to its start. For a long score use
     background=True, then performance_status or stop_performance with the returned ID."""
-    global _playback, _last_performance
     try:
         events = performance.compile_score(notes, bpm)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     synth = client()
     stop = threading.Event() if background else (_cancelled.get() or threading.Event())
-    with _playback_lock:
-        if _changing_patch or _playback is not None:
+    target = _target()
+    with target.playback_lock:
+        if target.changing_patch or target.playback is not None:
             return {
                 "ok": False,
                 "error": "Playback or a patch change is in progress. Use stop_notes or wait.",
             }
         run = performance.PlaybackRun(len(notes), len(events), events[-1].seconds, stop)
-        _playback = stop
-        _last_performance = run
+        target.playback = stop
+        target.last_performance = run
         if background:
             worker = threading.Thread(
-                target=_perform, args=(synth, events, run), name="surge-score", daemon=True
+                target=_perform, args=(target, synth, events, run), name="surge-score", daemon=True
             )
             try:
                 worker.start()
@@ -2107,7 +2243,7 @@ def play_performance(
                 run.error = str(exc)
                 run.finished = time.monotonic()
                 run.done.set()
-                _playback = None
+                target.playback = None
                 return {"ok": False, **run.status()}
             return {
                 "ok": True,
@@ -2116,14 +2252,15 @@ def play_performance(
                 **run.status(),
                 "tip": "Use performance_status to check completion or interruptions.",
             }
-    return _perform(synth, events, run)
+    return _perform(target, synth, events, run)
 
 
 @tool("Check score progress", read_only=True)
 def performance_status(performance_id: str = "") -> dict[str, object]:
     """Inspect progress or the final result of the latest performance."""
-    with _playback_lock:
-        run = _last_performance
+    target = _target()
+    with target.playback_lock:
+        run = target.last_performance
         if performance_id and (run is None or run.id != performance_id):
             return {
                 "ok": False,
@@ -2138,8 +2275,9 @@ def performance_status(performance_id: str = "") -> dict[str, object]:
 @tool("Stop a score", idempotent=True)
 def stop_performance(performance_id: str) -> dict[str, object]:
     """Stop the identified score and release its voices. Other held notes continue."""
-    with _playback_lock:
-        run = _last_performance
+    target = _target()
+    with target.playback_lock:
+        run = target.last_performance
         if run is None or run.id != performance_id:
             return {"ok": False, "error": "Unknown performance ID. Check performance_status."}
         if not run.done.is_set():
@@ -2213,12 +2351,13 @@ def play_frequency(hz: float, seconds: float = 1.0, velocity: int = 90) -> dict[
 def stop_notes(immediate: bool = False) -> dict[str, object]:
     """Interrupt the current audition and release notes. immediate=True also cuts sound tails."""
     release_error = None
-    with _playback_lock:
-        if _playback is not None:
-            _playback.set()
+    target = _target()
+    with target.playback_lock:
+        if target.playback is not None:
+            target.playback.set()
         synth = client()
         try:
-            _voices.release_owned(synth.send, list(_voices.held.values()))
+            target.voices.release_owned(synth.send, list(target.voices.held.values()))
         except OSError as exc:
             release_error = str(exc)
         if immediate:
@@ -2232,7 +2371,7 @@ def stop_notes(immediate: bool = False) -> dict[str, object]:
             synth.send("/allsoundoff")
         else:
             synth.send("/allnotesoff")
-        _voices.held.clear()
+        target.voices.held.clear()
     return {**_SENT, "release_error": release_error}
 
 
@@ -2309,7 +2448,7 @@ def set_macro(number: int, value: float) -> dict[str, object]:
     }
 
 
-@tool("Render a WAV preview", destructive=True)
+@tool("Render a WAV preview", destructive=True, live=False)
 def render_preview(
     notes: list[str],
     seconds: float = 2.0,
@@ -2341,10 +2480,12 @@ def render_preview(
 @mcp.resource("surge://guide")
 def guide_resource() -> str:
     """Setup and sound-design guide for Surge XT over MCP."""
+    config = _target().config
     return (
         "# Surge XT MCP guide\n\n"
         "1. Install Surge XT 1.3.4 and open it (standalone or DAW plugin).\n"
-        f"2. Set OSC In to {_config.osc_send_port} and OSC Out to {_config.osc_recv_port}.\n"
+        f"2. Set OSC In to {config.osc_send_port} and OSC Out to {config.osc_recv_port}.\n"
+        "For several synths use unique port pairs, then list_instances and pass instance by name.\n"
         "3. Call surge_status, then design_sound -> load_patch(start_patch) -> apply_recipe "
         "-> play_chord.\n"
         "4. Refine with set_filter / set_envelope / set_parameter, then save_patch.\n"
@@ -2438,7 +2579,7 @@ def sound_check() -> str:
 
 def main() -> None:
     """Console entry point: stdio by default, HTTP when MCP_TRANSPORT=http."""
-    global _config, _client
+    global _config, _instances
     parser = argparse.ArgumentParser(
         prog="surge-xt-mcp", description="Surge XT OSC control over MCP"
     )
@@ -2463,6 +2604,10 @@ def main() -> None:
         osc_recv_port=args.osc_recv_port,
     )
     try:
+        _instances = InstanceRegistry(_config)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
         if args.doctor:
             try:
                 diagnosis = surge_doctor()
@@ -2476,15 +2621,8 @@ def main() -> None:
         else:
             _run_transport()
     finally:
-        if _client is not None:
-            try:
-                with _playback_lock:
-                    if _playback is not None:
-                        _playback.set()
-                    _voices.release_owned(_client.send, list(_voices.held.values()))
-            finally:
-                _client.close()
-                _client = None
+        _instances.close()
+        _instances = None
 
 
 def _run_transport() -> None:

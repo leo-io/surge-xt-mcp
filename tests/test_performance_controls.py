@@ -82,8 +82,8 @@ class Synth:
 @pytest.fixture
 def synth(monkeypatch: pytest.MonkeyPatch) -> Synth:
     peer = Synth()
-    monkeypatch.setattr(server, "_client", peer)
-    monkeypatch.setattr(server, "_voices", performance.Voices())
+    monkeypatch.setattr(server._registry().primary, "osc", peer)
+    monkeypatch.setattr(server._registry().primary, "voices", performance.Voices())
     return peer
 
 
@@ -414,7 +414,7 @@ def test_legacy_tuning_sends_once_and_preserves_confirmation_semantics(
             self.packets.append((address, args))
 
     old = Legacy()
-    monkeypatch.setattr(server, "_client", old)
+    monkeypatch.setattr(server._registry().primary, "osc", old)
     assert not server.set_tuning_folder("scl", str(tmp_path))["verified"]
     r = server.set_standard_tuning()
     assert r["ok"] and not r["verified"]
@@ -637,7 +637,7 @@ class AlgorithmSynth:
 @pytest.fixture
 def algorithm(monkeypatch: pytest.MonkeyPatch) -> AlgorithmSynth:
     peer = AlgorithmSynth()
-    monkeypatch.setattr(server, "_client", peer)
+    monkeypatch.setattr(server._registry().primary, "osc", peer)
     monkeypatch.setattr(server, "_VERIFY_DEADLINE_S", 0.15)
     return peer
 
@@ -758,7 +758,7 @@ class DumpSynth:
 
 def test_describe_patch_summarizes_one_dump(monkeypatch: pytest.MonkeyPatch) -> None:
     peer = DumpSynth()
-    monkeypatch.setattr(server, "_client", peer)
+    monkeypatch.setattr(server._registry().primary, "osc", peer)
     monkeypatch.setattr(server, "_config", replace(server._config, osc_host="studio.example"))
     summary = server.describe_patch()
     assert summary["ok"] and summary["name"] == "Glass" and summary["category"] == "Keys"
